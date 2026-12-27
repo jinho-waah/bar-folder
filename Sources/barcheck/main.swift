@@ -27,7 +27,7 @@ func run() async {
     case "shoot":
         let folder = URL(fileURLWithPath: arguments[1])
         let active = MenuBar.visible(MenuBar.drawn()) ?? []
-        let shots = await BarCamera.shoot(active, patience: 2)
+        let shots = await BarCamera.shoot(active)
         log("지금 화면에 보이는 앱 \(active.count)개 중 \(shots.count)개를 찍었습니다.")
         for (pid, pictures) in shots {
             let name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "\(pid)"

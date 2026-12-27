@@ -169,7 +169,7 @@ private struct FolderEditor: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .scrollEdgeEffectHidden(true, for: .all)
-            .frame(maxHeight: maximumHeight - 480)
+            .frame(maxHeight: maximumHeight - 550)
             .fixedSize(horizontal: false, vertical: true)
             Button("찾는 앱이 없으면 메뉴 막대 설정에서 켜 주세요") {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension")!)
@@ -241,33 +241,48 @@ private struct SizePicker: View {
     private func name(_ size: GridSize) -> String { "가로 \(size.columns) × 세로 \(size.rows)" }
 }
 
-/// 폴더 아이콘 고르기. 네 줄 남짓만 보이고 나머지는 밀어서 본다.
+/// 폴더 아이콘 고르기. 위에서 묶음을 누르면 그 안의 아이콘이 아래에 모두 보인다.
 private struct SymbolPicker: View {
     @Binding var symbol: String
+    @State private var shown: SymbolGroup
+
+    init(symbol: Binding<String>) {
+        _symbol = symbol
+        shown = Folder.symbolGroups.first { $0.symbols.contains(symbol.wrappedValue) } ?? Folder.symbolGroups[0]
+    }
 
     var body: some View {
-        ScrollViewReader { scroll in
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 9), spacing: 4) {
-                    ForEach(Folder.symbols, id: \.self) { name in
-                        Button { symbol = name } label: {
-                            Image(systemName: name).font(.system(size: 14)).frame(width: 28, height: 26)
-                                .background(symbol == name ? Color.accentColor.opacity(0.25) : .clear, in: .rect(cornerRadius: 6))
-                                .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(symbol == name ? .isSelected : [])
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 0) {
+                ForEach(Folder.symbolGroups) { group in
+                    let isShown = group.id == shown.id
+                    Button { shown = group } label: {
+                        Image(systemName: group.symbols[0]).font(.system(size: 11)).frame(maxWidth: .infinity).frame(height: 22)
+                            .foregroundStyle(isShown ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                            .contentShape(.rect)
                     }
+                    .buttonStyle(.plain)
+                    .help(group.name)
+                    .accessibilityLabel(group.name)
+                    .accessibilityAddTraits(isShown ? .isSelected : [])
                 }
-                .padding(.vertical, 6)
             }
-            .scrollIndicators(.never)
-            .scrollEdgeEffectHidden(true, for: .all)
-            .onAppear { scroll.scrollTo(symbol, anchor: .center) }
+            Divider()
+            Text(shown.name).font(.caption).foregroundStyle(.secondary).padding(.leading, 4)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 9), spacing: 4) {
+                ForEach(shown.symbols, id: \.self) { name in
+                    Button { symbol = name } label: {
+                        Image(systemName: name).font(.system(size: 14)).frame(width: 28, height: 26)
+                            .background(symbol == name ? Color.accentColor.opacity(0.25) : .clear, in: .rect(cornerRadius: 6))
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(symbol == name ? .isSelected : [])
+                }
+            }
         }
-        .frame(height: 138)
+        .padding(6)
         .background(.primary.opacity(0.05), in: .rect(cornerRadius: 8))
-        .clipShape(.rect(cornerRadius: 8))
         .padding(.horizontal, 16)
     }
 }

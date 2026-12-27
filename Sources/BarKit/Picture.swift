@@ -35,39 +35,30 @@ public struct Picture: Codable, Equatable, Sendable {
 }
 
 public enum BarCamera {
-    /// 한 번 찍은 메뉴바.
-    private struct Shot {
-        /// 모든 아이콘의 자리. 하나라도 옮겨 갔으면 나머지도 밀리는 중일 수 있다.
-        let layout: [DrawnItem]
-        /// 찍으려는 앱의 아이콘들.
-        let icons: [pid_t: [Pixels]]
-        let taken = Date.now
-        /// 자리가 이렇게 된 때.
-        var since = Date.now
-    }
-
     /// 지금 메뉴바에 온전히 그려져 있는 아이콘들의 모습. 앱마다 왼쪽부터 차례로 담는다.
     ///
     /// 다른 앱의 아이콘은 지금 쓰는 화면에만 제대로 그려지므로 그 화면의 메뉴바만 찍는다.
     ///
-    /// 아이콘이 밀리거나 서서히 나타나는 동안에는 macOS가 알려 주는 자리와 그려진 자리가 달라 옆 아이콘이 섞인다.
-    /// 그래서 잇달아 찍어 그대로인 것만 쓴다. 스스로 움직이는 아이콘은 자리가 1초 넘게 그대로면 멈춘 것으로 본다.
-    /// - Parameter patience: 모두 멈출 때까지 기다릴 시간. 0이면 두 번만 찍어 본다.
-    public static func shoot(_ pids: Set<pid_t>, patience: TimeInterval) async -> [pid_t: [Picture]] {
+    /// 아이콘이 들고 날 때 macOS는 옮겨 갈 자리부터 알려 주고 그림은 나중에 옮긴다. 그사이에 찍으면 옆 아이콘이 찍히거나 반씩 섞인다.
+    /// 그래서 모든 자리가 1초 넘게 그대로일 때만 찍고, 잇달아 찍은 두 장이 같아야 쓴다. 스스로 움직이는 아이콘은 1초를 더 보고 쓴다.
+    /// - Parameter seconds: 기다릴 시간. 그때까지 멈추지 않은 아이콘은 담지 않는다.
+    public static func shoot(_ pids: Set<pid_t>, within seconds: TimeInterval = 4) async -> [pid_t: [Picture]] {
         guard Permission.recordsScreen else { return [:] }
-        let end = Date.now + patience
-        var still: [pid_t: [Pixels]] = [:]
-        var last = await take(pids)
-        while let shot = last, !Set(shot.icons.keys).isSubset(of: still.keys) {
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled, var next = await take(pids) else { break }
-            if next.layout == shot.layout {
-                next.since = shot.since
-                let hasSettled = shot.taken.timeIntervalSince(shot.since) > 1
-                for (pid, icons) in shot.icons where hasSettled || next.icons[pid] == icons { still[pid] = icons }
+        let end = Date.now + seconds
+        var (layout, since) = ([DrawnItem](), Date.now)
+        var (last, still) = ([pid_t: [Pixels]](), [pid_t: [Pixels]]())
+        while !Task.isCancelled, Date.now < end {
+            let now = await offMain { MenuBar.drawn(activeOnly: true) }
+            if now != layout { (layout, since, last) = (now, .now, [:]) }
+            let age = Date.now.timeIntervalSince(since)
+            if age > 1 {
+                let shot = await take(pids, layout)
+                for (pid, icons) in last where icons == shot[pid] || age > 2 { still[pid] = icons }
+                last = shot
+                let placed = Set(layout.filter { pids.contains($0.pid) && !$0.isOmitted }.map(\.pid))
+                if placed.isSubset(of: still.keys) { break }
             }
-            last = next
-            if Date.now >= end { break }
+            try? await Task.sleep(for: .milliseconds(200))
         }
         return await offMain { [still] in
             Dictionary(uniqueKeysWithValues: still.map { pid, icons in
@@ -77,10 +68,10 @@ public enum BarCamera {
         }
     }
 
-    private static func take(_ pids: Set<pid_t>) async -> Shot? {
-        let layout = await offMain { MenuBar.drawn(activeOnly: true) }
+    /// 메뉴바를 한 번 찍어 이 앱들의 아이콘만 잘라 낸다.
+    private static func take(_ pids: Set<pid_t>, _ layout: [DrawnItem]) async -> [pid_t: [Pixels]] {
         let wanted = layout.filter { pids.contains($0.pid) && !$0.isOmitted }.sorted { $0.frame.minX < $1.frame.minX }
-        guard let bar = wanted.first?.bar, let image = await capture(bar) else { return nil }
+        guard let bar = wanted.first?.bar, let image = await capture(bar) else { return [:] }
         return await offMain {
             var icons: [pid_t: [Pixels]] = [:]
             for item in wanted {
@@ -88,7 +79,8 @@ public enum BarCamera {
                     .applying(CGAffineTransform(scaleX: Picture.scale, y: Picture.scale)).integral
                 if let pixels = image.cropping(to: area).flatMap(Pixels.init) { icons[item.pid, default: []].append(pixels) }
             }
-            return Shot(layout: layout, icons: icons)
+            // 자리만 잡고 아직 그려지지 않은 아이콘도 있다.
+            return icons.filter { $0.value.allSatisfy { $0.inkBounds != nil } }
         }
     }
 

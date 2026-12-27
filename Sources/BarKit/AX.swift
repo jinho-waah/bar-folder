@@ -62,6 +62,29 @@ extension AXUIElement {
     }
 }
 
+/// 다른 프로그램이 보내는 접근성 신호. 붙들고 있는 동안만 듣는다.
+@MainActor
+final class Signal {
+    let pid: pid_t
+    private let observer: AXObserver
+    private let receive: @MainActor () -> Void
+
+    /// 들을 수 없으면 nil.
+    init?(_ name: String, from pid: pid_t, receive: @escaping @MainActor () -> Void) {
+        var made: AXObserver?
+        AXObserverCreate(pid, { _, _, _, signal in
+            guard let signal else { return }
+            MainActor.assumeIsolated { Unmanaged<Signal>.fromOpaque(signal).takeUnretainedValue().receive() }
+        }, &made)
+        guard let made else { return nil }
+        (self.pid, observer, self.receive) = (pid, made, receive)
+        guard AXObserverAddNotification(made, .app(pid), name as CFString, Unmanaged.passUnretained(self).toOpaque()) == .success else { return nil }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(made), .commonModes)
+    }
+
+    isolated deinit { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
+}
+
 /// 다른 앱의 대답을 기다리는 일은 메인 스레드 밖에서 한다.
 public func offMain<T>(_ work: @escaping () -> T) async -> T {
     await withCheckedContinuation { done in

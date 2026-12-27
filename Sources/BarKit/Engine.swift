@@ -128,7 +128,20 @@ public final class Engine {
     @ObservationIgnored private var visit: Task<Void, Never>?
     @ObservationIgnored private var applying: Task<Void, Never>?
     @ObservationIgnored private var mustApplyAgain = false
+    /// 메뉴바의 배치가 바뀔 때마다 오는 신호.
+    @ObservationIgnored private var barSignal: Signal?
     @ObservationIgnored private var checking: Task<Void, Never>?
+    @ObservationIgnored private var mustCheckAgain = false
+    /// 마지막으로 무언가를 감춘 때.
+    @ObservationIgnored private var hiddenAt = Date.distantPast
+    /// 감추면서 난 자리에 생략되었던 아이콘이 다시 보일 수 있는지.
+    @ObservationIgnored private var hasMadeRoom = false
+    /// 감췄는데도 나와 있어서, 다시 감추려고 잠깐 빼놓은 앱.
+    @ObservationIgnored private var strays: Set<String> = []
+    /// 모습을 몰라서 꺼내 본 앱. 아이콘이 없는 앱일 수도 있으므로 한 번만 꺼내 본다.
+    @ObservationIgnored private var triedToPhotograph: Set<pid_t> = []
+    /// 여러 번 다시 감춰도 들어가지 않은 앱. 다시 켜질 때까지 그대로 둔다.
+    @ObservationIgnored private var stubborn: Set<pid_t> = []
     @ObservationIgnored private var permissionWait: Task<Void, Never>?
     @ObservationIgnored private var observers: [Any] = []
 
@@ -189,6 +202,7 @@ public final class Engine {
         if sorted != apps { apps = sorted }
         lookAtSwitches()
         followApps()
+        checkHidden()
         if state != .ready { setNeedsApply() }
         guard let seen else { return }
         // 사용자가 직접 꺼 둔 아이콘은 보이지 않는 게 맞다.
@@ -209,7 +223,8 @@ public final class Engine {
                 guard await offMain({ Mouse.click(menuBar: CGPoint(x: icon.midX, y: icon.midY), button) }) else { return false }
                 newsWatch.looked(at: [item.app])
                 self.popups = popups
-                let shot = Task { await photographVisitor(item) }
+                // 나온 김에 지금 모습을 찍어 둔다. 그사이 들어갔으면 버린다.
+                let shot = Task { _ = await photograph([item.app]) }
                 await stay(icon, popups)
                 shot.cancel()
                 return true
@@ -293,34 +308,53 @@ public final class Engine {
 
     /// 폴더 속 아이콘을 잠깐 메뉴바에 꺼내 지금 모습을 찍는다.
     public func refreshPictures(in folder: Folder) {
-        startVisit { [self] in
-            let members = Set(folder.apps).subtracting(switchedOff)
-            guard showsPictures, let item = apps.first(where: { members.contains($0.id) })?.items.first else { return }
-            visitors = members
-            arrange()
-            _ = await withRoom(for: item) { _ in
-                await photograph(visitors, patience: 3)
-                return true
-            }
-            await putBack()
-        }
+        let members = Set(folder.apps).subtracting(switchedOff)
+        let items = apps.filter { members.contains($0.id) }.compactMap(\.items.first)
+        if showsPictures { startVisit { await self.bringOut(items, makesRoom: true) } }
     }
 
-    /// 나온 김에 지금 모습을 찍어 둔다. 그사이 들어갔으면 버린다.
-    private func photographVisitor(_ item: BarItem) async {
-        try? await Task.sleep(for: .milliseconds(700))
-        if !Task.isCancelled { await photograph([item.app], patience: 3) }
+    /// 모습을 모르는 아이콘을 잠깐 메뉴바에 꺼내 찍는다. 스스로 하는 일이라 자리를 내려고 다른 아이콘을 치우지는 않는다.
+    private func photographUnknown() {
+        guard showsPictures, !isPaused, visitors.isEmpty else { return }
+        let unknown = Self.running(grouped.subtracting(hider.off(among: grouped))).filter { app, pid in
+            pictures.load(app).isEmpty && !triedToPhotograph.contains(pid)
+        }
+        guard !unknown.isEmpty else { return }
+        triedToPhotograph.formUnion(unknown.values)
+        startVisit { await self.bringOut(unknown.map { BarItem(app: $0, pid: $1, index: 0, title: nil) }, makesRoom: false) }
+    }
+
+    /// 한꺼번에 꺼내 찍고, 자리가 모자라 나오지 못한 것은 다시 꺼내 찍는다.
+    private func bringOut(_ items: [BarItem], makesRoom: Bool) async {
+        var left = items
+        while let first = left.first, !Task.isCancelled {
+            visitors = Set(left.map(\.app))
+            arrange()
+            var taken: Set<String> = []
+            if makesRoom {
+                _ = await withRoom(for: first) { _ in
+                    taken = await photograph(visitors)
+                    return true
+                }
+            } else if await offMain({ MenuBar.settledIcon(of: first.pid, first.index) }) != nil {
+                taken = await photograph(visitors)
+            }
+            // 맨 앞의 것은 찍지 못했어도 또 꺼내지 않는다.
+            left.removeAll { $0.app == first.app || taken.contains($0.app) }
+        }
+        await putBack()
     }
 
     /// 지금 메뉴바에 보이는 모습을 찍어 둔다. 기다려도 아이콘이 멈추지 않으면 전에 찍은 것을 그대로 쓴다.
-    private func photograph(_ members: Set<String>, patience: TimeInterval) async {
-        guard showsPictures, !members.isEmpty else { return }
+    /// - Returns: 찍은 앱.
+    private func photograph(_ members: Set<String>) async -> Set<String> {
+        guard showsPictures, !members.isEmpty else { return [] }
         let pids = Self.running(members)
-        let shots = await BarCamera.shoot(Set(pids.values), patience: patience)
-        guard !Task.isCancelled else { return }
-        for (id, pid) in pids {
-            if let shot = shots[pid] { keep(shot, of: id) }
-        }
+        let shots = await BarCamera.shoot(Set(pids.values))
+        guard !Task.isCancelled else { return [] }
+        let taken = pids.filter { shots[$0.value] != nil }
+        for (id, pid) in taken { keep(shots[pid] ?? [], of: id) }
+        return Set(taken.keys)
     }
 
     private func keep(_ shot: [Picture], of app: String) {
@@ -348,7 +382,7 @@ public final class Engine {
         }
     }
 
-    /// 감춰도 되는지 살피고, 감추기 전의 모습을 찍어 둔 뒤 감춘다.
+    /// 감춰도 되는지 살피고, 모습을 모르는 아이콘은 찍어 둔 뒤 감춘다.
     private func apply() async {
         guard Permission.controlsApps else {
             giveBack()
@@ -370,12 +404,13 @@ public final class Engine {
             return state = .iconMissing
         }
         if state != .stuck { state = .ready }
+        followBar()
         if !isPaused {
-            let shown = grouped.subtracting(hider.hidden(among: grouped))
-            // 앱이 막 켜졌을 때는 메뉴바가 어수선하다. 모습을 모르는 아이콘이 있을 때만 가라앉기를 기다린다.
-            await photograph(shown, patience: shown.contains { pictures.load($0).isEmpty } ? 3 : 0)
+            // 찍으려면 메뉴바가 가라앉기를 기다려야 한다. 모습을 아는 아이콘은 바로 감춘다.
+            _ = await photograph(grouped.subtracting(hider.hidden(among: grouped)).filter { pictures.load($0).isEmpty })
         }
         arrange()
+        photographUnknown()
     }
 
     private var grouped: Set<String> { Set(folders.flatMap(\.apps)) }
@@ -385,31 +420,55 @@ public final class Engine {
         guard state == .ready || state == .stuck else { return }
         // 모두 꺼내 둔 동안에는 손님을 따로 꺼낼 일이 없다.
         let showsAll = isPaused && !isClearing
-        let hidden = grouped.union(isClearing ? apps.map(\.id) : [])
-        guard let new = hider.hide(hidden, except: showsAll ? [] : visitors, isShelfOn: showsAll) else { return state = .unsupported }
-        if !new.isEmpty { check(new) }
+        guard let new = hider.hide(toHide, except: showsAll ? [] : visitors.union(strays), isShelfOn: showsAll) else { return state = .unsupported }
+        guard !new.isEmpty else { return }
+        (hiddenAt, hasMadeRoom) = (.now, true)
+        checkHidden()
     }
 
-    /// 방금 감춘 아이콘이 정말 사라졌는지 본다. 하나도 사라지지 않았으면 메뉴바가 설정을 따르지 않는 것이다.
-    private func check(_ hidden: Set<String>) {
-        checking?.cancel()
+    private var toHide: Set<String> { grouped.union(isClearing ? apps.map(\.id) : []) }
+
+    /// 감춘 아이콘이 정말 들어갔는지 보고, 나와 있으면 다시 감춘다.
+    ///
+    /// macOS는 앱이 켜질 때 그 앱의 스위치만 보고 아이콘을 띄운다. 그래서 감춰 둔 앱도 다시 켜지면 나온다. 목록에서 뺐다가 다시 넣어야 들어간다.
+    /// 거듭해도 하나도 들어가지 않으면 메뉴바가 설정을 따르지 않는 것이다.
+    private func checkHidden() {
+        guard checking == nil else { return mustCheckAgain = true }
         checking = Task {
-            // macOS는 0.8초쯤 뒤에 아이콘을 치운다. 그러니 지금 놓인 것이 감추기 전의 모습이다.
-            let before = await drawnPIDs()
-            for _ in 0..<2 {
-                try? await Task.sleep(for: .seconds(1.5))
-                let now = await drawnPIDs()
-                // 그사이 다시 꺼낸 것은 보이는 게 맞다.
-                let pids = before.intersection(Self.running(hider.hidden(among: hidden)).values)
-                guard !Task.isCancelled, !pids.isEmpty else { return }
-                if !pids.isSubset(of: now) {
-                    if state == .stuck { state = .ready }
-                    // 자리가 나서 생략되었던 아이콘이 다시 보일 수 있다.
-                    if !unseenPIDs.isEmpty { await refresh() }
-                    return
+            var tries = 0
+            repeat {
+                // 배치가 바뀌면 신호가 화면마다 하나씩 잇달아 온다.
+                try? await Task.sleep(for: .milliseconds(100))
+                // 감춘 아이콘은 0.8초쯤 뒤에 사라진다.
+                while hiddenAt.timeIntervalSinceNow > -1.5 { try? await Task.sleep(for: .milliseconds(200)) }
+                mustCheckAgain = false
+                let drawn = await drawnPIDs()
+                let hidden = Self.running(hider.hidden(among: toHide)).filter { !stubborn.contains($0.value) }
+                let out = hidden.filter { drawn.contains($0.value) }
+                // 화면이 잠겨 읽히지 않거나 그사이 또 감췄으면 지금 본 것으로는 알 수 없다.
+                guard !drawn.isEmpty, state == .ready || state == .stuck, hiddenAt.timeIntervalSinceNow < -1.5 else { continue }
+                if out.isEmpty {
+                    tries = 0
+                    if state == .stuck, !hidden.isEmpty { state = .ready }
+                    if hasMadeRoom {
+                        hasMadeRoom = false
+                        if !unseenPIDs.isEmpty { await refresh() }
+                    }
+                } else if tries < 3 {
+                    tries += 1
+                    strays = Set(out.keys)
+                    arrange()
+                    // 바로 다시 넣으면 macOS가 바뀐 줄 모른다.
+                    try? await Task.sleep(for: .milliseconds(100))
+                    strays = []
+                    arrange()
+                    mustCheckAgain = true
+                } else {
+                    if out.count == hidden.count { state = .stuck }
+                    stubborn.formUnion(out.values)
                 }
-            }
-            if state == .ready { state = .stuck }
+            } while mustCheckAgain
+            checking = nil
         }
     }
 
@@ -433,6 +492,14 @@ public final class Engine {
             await refresh()
             setNeedsApply()
         }
+    }
+
+    /// 메뉴바가 다시 켜지면 감춘 아이콘도 모두 새로 띄운다.
+    private func followBar() {
+        guard let agent = MenuBar.pid(of: MenuBar.agentID), agent != barSignal?.pid else { return }
+        barSignal = Signal(kAXLayoutChangedNotification, from: agent) { [weak self] in self?.checkHidden() }
+        stubborn = []
+        checkHidden()
     }
 
     private func observe() {
@@ -459,6 +526,7 @@ public final class Engine {
     /// 담긴 앱이 켜지면 다른 자리로 옮겨 갔을 수 있으므로 다시 맞춘다.
     private func launchedOrQuit(_ changed: [String]) {
         if changed.contains(Banners.centerID) { followApps() }
+        if changed.contains(MenuBar.agentID) { followBar() }
         guard !grouped.isDisjoint(with: changed) else { return }
         setNeedsApply()
         Task { await refresh() }

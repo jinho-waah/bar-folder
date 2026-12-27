@@ -118,7 +118,7 @@ final class NewsWatch {
     private var news = News() { didSet { if news.apps != oldValue.apps { onChange(news.apps) } } }
     private var homes = Homes()
     private var badges: Task<Void, Never>?
-    private var center: (pid: pid_t, observer: AXObserver)?
+    private var center: Signal?
     private var looking: Task<Void, Never>?
     /// 떠 있는 알림마다 어느 앱의 것인지. 담기지 않은 앱이면 빈 글자.
     private var owners: [String: String] = [:]
@@ -180,19 +180,9 @@ final class NewsWatch {
 
     private func followBanners(_ isNeeded: Bool) {
         guard isNeeded, let pid = MenuBar.pid(of: Banners.centerID), pid != center?.pid else { return }
-        if let center { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(center.observer), .commonModes) }
-        center = nil
-        var made: AXObserver?
-        AXObserverCreate(pid, { _, _, _, watch in
-            guard let watch else { return }
-            MainActor.assumeIsolated { Unmanaged<NewsWatch>.fromOpaque(watch).takeUnretainedValue().look() }
-        }, &made)
-        guard let made, AXObserverAddNotification(made, .app(pid), kAXWindowCreatedNotification as CFString, Unmanaged.passUnretained(self).toOpaque()) == .success
-        else { return }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(made), .commonModes)
-        center = (pid, made)
+        center = Signal(kAXWindowCreatedNotification, from: pid) { [weak self] in self?.look() }
         // 직접 닫을 때까지 남는 알림이 이미 떠 있을 수 있다.
-        look()
+        if center != nil { look() }
     }
 
     /// 알림이 떠 있는 동안 어느 앱의 것인지 본다. 이어서 뜨는 알림은 같은 창에 나타나므로 창이 사라질 때까지 본다.

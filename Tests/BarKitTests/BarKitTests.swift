@@ -59,10 +59,10 @@ private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
 }
 
 @Suite struct 폴더_아이콘 {
-    @Test func 모두_실제로_있고_겹치지_않는다() {
-        #expect(Folder.symbols.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil } == [])
-        #expect(Set(Folder.symbols).count == Folder.symbols.count)
-        #expect(Folder.symbols.count.isMultiple(of: 9), "한 줄에 아홉 개씩 놓는다")
+    @Test(arguments: Folder.symbolGroups) func 모두_실제로_있고_겹치지_않는다(_ group: SymbolGroup) {
+        #expect(group.symbols.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil } == [])
+        #expect(Set(group.symbols).count == group.symbols.count)
+        #expect(group.symbols.count == 45, "묶음마다 아홉 개씩 다섯 줄이어야 바꿔 눌러도 화면이 들썩이지 않는다")
     }
 }
 
