@@ -144,6 +144,13 @@ public final class Engine {
     @ObservationIgnored private var stubborn: Set<pid_t> = []
     @ObservationIgnored private var permissionWait: Task<Void, Never>?
     @ObservationIgnored private var observers: [Any] = []
+    @ObservationIgnored private lazy var lock = ScreenLock(onChange: { [weak self] in self?.lockChanged($0) })
+    /// 메뉴바가 읽히기를 기다리고 있으면 그 기다림. 살필 일이 새로 생기면 그만두게 한다.
+    @ObservationIgnored private var barWait: Task<Void, Never>?
+    /// 잠기지 않았는데도 메뉴바가 읽히지 않기 시작한 때.
+    @ObservationIgnored private var unreadSince: ContinuousClock.Instant?
+    /// 이때부터 메뉴바를 읽어 본다. 잠금이 풀린 뒤 1초 남짓은 아직 읽히지 않는다.
+    @ObservationIgnored private var barReadable = ContinuousClock.now
 
     public init(defaults: UserDefaults = .standard, pictures: PictureStore = .standard) {
         self.defaults = defaults
@@ -372,7 +379,12 @@ public final class Engine {
     // MARK: 감추기
 
     private func setNeedsApply() {
-        guard applying == nil else { return mustApplyAgain = true }
+        guard applying == nil else {
+            mustApplyAgain = true
+            // 메뉴바가 읽히기를 기다리던 중이면 바로 다시 본다.
+            barWait?.cancel()
+            return
+        }
         applying = Task {
             repeat {
                 mustApplyAgain = false
@@ -394,11 +406,19 @@ public final class Engine {
             giveBack()
             return state = .iconMissing
         }
-        guard let isDrawn = await offMain({ MenuBar.waitForOwnIcon(3) }) else {
+        if barReadable > .now { try? await Task.sleep(until: barReadable, clock: .continuous) }
+        let heard = lock.heard
+        let bar = await offMain { () -> (isDrawn: Bool?, isLocked: Bool) in
+            let isDrawn = MenuBar.waitForOwnIcon(3)
+            return (isDrawn, isDrawn == nil && MenuBar.isScreenLocked)
+        }
+        if bar.isLocked { lock.noteLocked(askedAt: heard) }
+        guard let isDrawn = bar.isDrawn else {
             // 화면이 잠겨 메뉴바가 읽히지 않는다. 감춘 것은 그대로 두고, 읽힐 때 다시 본다.
-            try? await Task.sleep(for: .seconds(2))
+            if !mustApplyAgain { await untilBarMayBeRead() }
             return mustApplyAgain = true
         }
+        unreadSince = nil
         guard isDrawn else {
             giveBack()
             return state = .iconMissing
@@ -411,6 +431,32 @@ public final class Engine {
         }
         arrange()
         photographUnknown()
+    }
+
+    /// 메뉴바가 읽히지 않을 때, 다시 읽어 볼 만할 때까지 기다린다. 그사이 살필 일이 새로 생기면 바로 돌아온다.
+    ///
+    /// 잠겨 있으면 풀릴 때까지는 읽히지 않으므로 그때까지 쉰다. 2초마다 읽어 보던 때에는 잠긴 내내 헛돌았다.
+    /// 다른 까닭이면(메뉴바가 다시 켜지는 중이거나 막 풀린 뒤) 곧 읽히므로 자주 보다가, 그래도 안 되면 드물게 본다.
+    private func untilBarMayBeRead() async {
+        let pause = Task {
+            if lock.isLocked {
+                unreadSince = nil
+                await lock.untilUnlocked()
+            } else {
+                let since = unreadSince ?? .now
+                unreadSince = since
+                try? await Task.sleep(for: Self.retryDelay(after: .now - since))
+            }
+        }
+        barWait = pause
+        await pause.value
+        barWait = nil
+    }
+
+    /// 잠기지 않았는데도 메뉴바가 읽히지 않을 때 다음에 읽어 보기까지 둘 사이. 10초까지는 2초마다, 그 뒤로는 30초까지 늘린다.
+    /// - Parameter unread: 읽히지 않은 지 얼마나 되었는지. 살필 일이 몰려 여러 번 읽었다고 더 늘리지 않도록 횟수가 아니라 시간으로 정한다.
+    nonisolated static func retryDelay(after unread: Duration) -> Duration {
+        min(.seconds(30), max(.seconds(2), unread / 5))
     }
 
     private var grouped: Set<String> { Set(folders.flatMap(\.apps)) }
@@ -512,14 +558,17 @@ public final class Engine {
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.setNeedsApply() } })
-        // 잠긴 동안에는 알림도 Dock 배지도 읽히지 않는다. 풀리면 그사이 온 것을 본다.
-        observers.append(DistributedNotificationCenter.default().addObserver(
-            forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main
-        ) { [weak self] _ in MainActor.assumeIsolated { self?.unlocked() } })
+        lock.listen()
     }
 
-    private func unlocked() {
-        newsWatch.unlocked()
+    /// 잠긴 동안에는 메뉴바도 알림도 읽히지 않고, 폴더를 볼 사람도 없다. 그동안은 쉬고, 풀리면 그사이 바뀐 것을 본다.
+    private func lockChanged(_ isLocked: Bool) {
+        newsWatch.lockChanged(isLocked)
+        livePictures.lockChanged(isLocked)
+        guard !isLocked else { return }
+        barReadable = .now + .seconds(1.5)
+        // 메뉴바가 읽히기를 기다리던 중이면 드문드문 보던 것을 그만두고 곧 다시 본다.
+        barWait?.cancel()
         Task { await refresh() }
     }
 

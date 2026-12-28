@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Testing
 @testable import BarKit
 
@@ -406,6 +407,146 @@ private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
         let items = [item(1), item(1), item(1, active: false, window: 1), item(1, active: false, window: 1), item(2, omitted: true)]
         #expect(MenuBar.counts(items) == [1: 2, 2: 1])
     }
+
+    @Test func 오래_읽히지_않으면_드물게_다시_읽는다() {
+        let delays = [0, 5, 10, 20, 60, 600].map { Engine.retryDelay(after: .seconds($0)) }
+        #expect(delays == [2, 2, 2, 4, 12, 30].map { Duration.seconds($0) }, "처음 10초는 전처럼 2초마다, 아무리 오래되어도 30초마다는 본다")
+    }
+}
+
+@MainActor @Suite struct 화면_잠금 {
+    @MainActor final class Seen {
+        var changes: [Bool] = []
+        var isBack = false
+    }
+
+    /// 물어도 늘 잠겨 있다고 하고, 직접 물어보는 일은 없다시피 한 잠금.
+    func lock(_ seen: Seen? = nil) -> ScreenLock {
+        ScreenLock(reads: { true }, pace: .seconds(60)...(.seconds(60))) { seen?.changes.append($0) }
+    }
+
+    /// 길어도 3초 기다린다.
+    func wait(_ isDone: () -> Bool) async {
+        for _ in 0..<600 where !isDone() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func 잠겨_있지_않으면_기다리지_않는다() async {
+        let lock = lock()
+        await lock.untilUnlocked()
+        #expect(!lock.isLocked)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func 풀릴_때까지_기다린다() async {
+        let seen = Seen()
+        let lock = lock(seen)
+        lock.hear(true)
+        lock.hear(true)
+        let waiter = Task {
+            await lock.untilUnlocked()
+            seen.isBack = true
+        }
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(!seen.isBack && lock.isLocked)
+        lock.hear(false)
+        await waiter.value
+        #expect(seen.isBack && seen.changes == [true, false], "같은 상태를 거듭 알려도 한 번만 전한다")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func 기다리던_일을_그만두면_바로_돌아온다() async {
+        let lock = lock()
+        lock.hear(true)
+        let waiter = Task { await lock.untilUnlocked() }
+        try? await Task.sleep(for: .milliseconds(30))
+        waiter.cancel()
+        await waiter.value
+        #expect(lock.isLocked, "풀려서 돌아온 것이 아니다")
+        let late = Task { await lock.untilUnlocked() }
+        late.cancel()
+        await late.value
+    }
+
+    @Test(.timeLimit(.minutes(1))) func 풀렸다는_알림을_놓쳐도_직접_물어_알아챈다() async {
+        let isReallyLocked = OSAllocatedUnfairLock(initialState: true)
+        let seen = Seen()
+        let lock = ScreenLock(reads: { isReallyLocked.withLock { $0 } }, pace: .milliseconds(10)...(.milliseconds(40))) { seen.changes.append($0) }
+        lock.hear(true)
+        let waiter = Task { await lock.untilUnlocked() }
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(lock.isLocked && seen.changes == [true], "잠겨 있는 동안에는 그대로다")
+        isReallyLocked.withLock { $0 = false }
+        await waiter.value
+        #expect(!lock.isLocked && seen.changes == [true, false])
+    }
+
+    /// 다른 앱이 듣지 않는 이름으로 알림을 보내, 알림이 실제로 이 앱까지 오는지 본다.
+    @Test(.timeLimit(.minutes(1))) func macOS가_보내는_알림을_듣는다() async {
+        let names = (locked: "local.barfolder.tests.locked.\(UUID())", unlocked: "local.barfolder.tests.unlocked.\(UUID())")
+        let seen = Seen()
+        let lock = ScreenLock(reads: { false }, pace: .seconds(60)...(.seconds(60)), names: names) { seen.changes.append($0) }
+        lock.listen()
+        #expect(!lock.isLocked && seen.changes.isEmpty)
+        let center = DistributedNotificationCenter.default()
+        center.postNotificationName(.init(names.locked), object: nil, userInfo: nil, deliverImmediately: true)
+        await wait { lock.isLocked }
+        #expect(lock.isLocked)
+        let waiter = Task {
+            await lock.untilUnlocked()
+            seen.isBack = true
+        }
+        center.postNotificationName(.init(names.unlocked), object: nil, userInfo: nil, deliverImmediately: true)
+        await wait { seen.isBack }
+        #expect(seen.isBack && !lock.isLocked && seen.changes == [true, false])
+        waiter.cancel()
+    }
+
+    @Test func 풀렸다는_알림은_풀린_줄_알고_있었어도_전한다() {
+        let seen = Seen()
+        let lock = lock(seen)
+        lock.hear(false)
+        #expect(seen.changes == [false], "잠겼다는 알림을 놓쳤어도 풀린 뒤에 할 일은 한다")
+        lock.hear(true)
+        lock.hear(true)
+        lock.hear(false)
+        #expect(seen.changes == [false, true, false])
+    }
+
+    @Test func 읽는_사이에_알림이_왔으면_읽어_안_것을_버린다() {
+        let seen = Seen()
+        let lock = lock(seen)
+        lock.hear(true)
+        let asked = lock.heard
+        lock.hear(false)
+        lock.noteLocked(askedAt: asked)
+        #expect(!lock.isLocked, "풀리기 전에 읽은 것이다")
+        lock.noteLocked(askedAt: lock.heard)
+        lock.noteLocked(askedAt: lock.heard)
+        #expect(lock.isLocked && seen.changes == [true, false, true], "잠겼다는 알림을 놓쳤으면 읽은 것으로 바로잡는다")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func 읽어서_안_잠금은_곧_다시_물어_확인한다() async {
+        let isReallyLocked = OSAllocatedUnfairLock(initialState: false)
+        let lock = ScreenLock(reads: { isReallyLocked.withLock { $0 } }, pace: .milliseconds(10)...(.seconds(60)))
+        lock.noteLocked(askedAt: lock.heard)
+        #expect(lock.isLocked)
+        await lock.untilUnlocked()
+        #expect(!lock.isLocked, "잘못 읽은 것이면 60초가 아니라 곧 바로잡힌다")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func 다시_잠기면_앞서_묻던_것은_그만둔다() async {
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        let seen = Seen()
+        let lock = ScreenLock(reads: { asked.withLock { $0 += 1 }; return true }, pace: .milliseconds(10)...(.milliseconds(10))) { seen.changes.append($0) }
+        for _ in 0..<5 {
+            lock.hear(true)
+            lock.hear(false)
+        }
+        lock.hear(true)
+        let before = asked.withLock { $0 }
+        try? await Task.sleep(for: .milliseconds(200))
+        let rate = asked.withLock { $0 } - before
+        #expect(rate >= 1 && rate < 40, "묻는 일이 하나만 남아 있다 (\(rate)번)")
+        #expect(lock.isLocked && seen.changes.count == 11)
+    }
 }
 
 @Suite @MainActor struct 앱이_남긴_그림 {
@@ -444,6 +585,36 @@ private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
         try draw(60, for: "a")
         try await Task.sleep(for: .milliseconds(200))
         #expect(seen.count == count, "폴더에서 뺀 앱은 더 보지 않는다")
+    }
+
+    @Test func 화면이_잠긴_동안에는_읽지_않고_풀리면_한_번_읽는다() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        var seen: [CGFloat] = []
+        let live = LivePictures(root: root) { _, picture, _ in seen.append(picture.size.width) }
+        try draw(30, for: "a")
+        live.follow(["a"])
+        #expect(seen == [30])
+        live.lockChanged(true)
+        try draw(40, for: "a")
+        try draw(50, for: "a")
+        try await Task.sleep(for: .milliseconds(200))
+        live.follow(["a"])
+        #expect(seen == [30], "잠긴 동안에는 아무도 보지 못하므로, 바뀌어도 다시 불려도 읽지 않는다")
+        live.lockChanged(false)
+        #expect(seen == [30, 50], "풀리면 지금 모습을 한 번 읽는다")
+        try draw(60, for: "a")
+        await wait { seen.last == 60 }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(seen == [30, 50, 60], "풀린 뒤에는 다시 바로 따라가고, 한 번 바뀐 그림은 한 번만 읽는다")
+
+        // 잠긴 채로 켜졌을 때.
+        var later: [CGFloat] = []
+        let started = LivePictures(root: root) { _, picture, _ in later.append(picture.size.width) }
+        started.lockChanged(true)
+        started.follow(["a"])
+        #expect(later == [])
+        started.lockChanged(false)
+        #expect(later == [60])
     }
 
     @Test func 그림이_나중에_생기거나_폴더가_새로_만들어져도_따라간다() async throws {
@@ -497,6 +668,20 @@ private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
 
     @Test func 그려진_영역만_찾는다() throws {
         #expect(try #require(Pixels(sample())).inkBounds == CGRect(x: 2, y: 2, width: 5, height: 4))
+    }
+
+    @Test func 그릴_때마다_그림을_다시_풀지_않는다() throws {
+        let pixels = try #require(Pixels(sample()))
+        let picture = try #require(Picture(pixels, title: ""))
+        #expect(picture.isLight)
+        let onDark = try #require(picture.image(onDark: true)), onLight = try #require(picture.image(onDark: false))
+        #expect(onDark === picture.image(onDark: true) && onLight === picture.image(onDark: false))
+        #expect(onDark !== onLight)
+        // 흰 네모는 밝은 화면에서 검게 보이고, 빨간 점은 그대로다.
+        let shown = try #require(onLight.cgImage(forProposedRect: nil, context: nil, hints: nil).flatMap(Pixels.init))
+        #expect(color(shown, 1, 1) == [0, 0, 0, 255] && color(shown, 4, 1) == [255, 0, 0, 255])
+        let same = Picture(png: picture.png, size: picture.size, title: "다른 글자", isLight: picture.isLight)
+        #expect(same.image(onDark: true) === onDark, "같은 그림이면 어느 아이콘의 것이든 함께 쓴다")
     }
 
     @Test func 흑백만_뒤집고_색은_그대로_둔다() throws {

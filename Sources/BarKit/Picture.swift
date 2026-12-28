@@ -27,10 +27,45 @@ public struct Picture: Codable, Equatable, Sendable {
     }
 
     /// 밝은 화면에서는 어둡게, 어두운 화면에서는 밝게. 색이 있는 부분은 그대로 둔다.
+    ///
+    /// 폴더를 그릴 때마다, 마우스가 아이콘 위를 지날 때마다 불린다. 그때마다 그림을 다시 풀지 않도록 만든 것을 잠시 가지고 있는다.
     public func image(onDark dark: Bool) -> NSImage? {
-        guard let image = NSBitmapImageRep(data: png)?.cgImage else { return nil }
-        let shown = dark == isLight ? image : Pixels(image)?.invertingGrays().image
-        return shown.map { NSImage(cgImage: $0, size: size) }
+        let key = Shown(png: png, size: size, isInverted: dark != isLight)
+        if let made = Self.shown.object(forKey: key) { return made }
+        guard let image = NSBitmapImageRep(data: png)?.cgImage,
+              let shown = key.isInverted ? Pixels(image)?.invertingGrays().image : image
+        else { return nil }
+        let made = NSImage(cgImage: shown, size: size)
+        Self.shown.setObject(made, forKey: key, cost: shown.bytesPerRow * shown.height)
+        return made
+    }
+
+    /// 게이지처럼 자주 바뀌는 그림이 쌓이지 않도록 2MB까지만 둔다.
+    private static let shown: NSCache<Shown, NSImage> = {
+        let cache = NSCache<Shown, NSImage>()
+        cache.totalCostLimit = 2 << 20
+        return cache
+    }()
+
+    /// 화면에 보일 모습 하나를 가리킨다.
+    private final class Shown: NSObject {
+        let png: Data, size: CGSize, isInverted: Bool
+
+        init(png: Data, size: CGSize, isInverted: Bool) { (self.png, self.size, self.isInverted) = (png, size, isInverted) }
+
+        // 크기가 같은 PNG는 앞부분이 같다. 끝에 있는 검사값은 그림마다 다르다.
+        override var hash: Int {
+            var hasher = Hasher()
+            hasher.combine(png.count)
+            hasher.combine(png.suffix(16))
+            hasher.combine(isInverted)
+            return hasher.finalize()
+        }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? Shown else { return false }
+            return isInverted == other.isInverted && size == other.size && png == other.png
+        }
     }
 }
 

@@ -123,6 +123,8 @@ final class NewsWatch {
     /// 떠 있는 알림마다 어느 앱의 것인지. 담기지 않은 앱이면 빈 글자.
     private var owners: [String: String] = [:]
     private var activation: Any?
+    /// 화면이 잠겨 있는지. 잠긴 동안에는 아무도 폴더 아이콘을 보지 못하므로 배지를 묻지 않는다.
+    private var isLocked = false
 
     init(onChange: @escaping (Set<String>) -> Void) { self.onChange = onChange }
 
@@ -153,6 +155,8 @@ final class NewsWatch {
         badges?.cancel()
         let homes = homes
         guard !homes.apps.isEmpty else { return news.badged = [] }
+        // 잠긴 동안에는 알던 대로 두고, 풀리면 바로 다시 묻는다. Dock은 잠겨 있어도 읽힌다.
+        guard !isLocked else { return }
         badges = Task {
             var icons = await offMain { Self.dockIcons(homes) }
             // 막 켜진 앱은 조금 뒤에 Dock에 나타나므로 한 번 더 찾는다.
@@ -208,8 +212,15 @@ final class NewsWatch {
         }
     }
 
+    /// 화면이 잠기거나 풀렸다. 풀리면 그사이 온 것을 본다.
+    func lockChanged(_ isLocked: Bool) {
+        self.isLocked = isLocked
+        followBadges()
+        if !isLocked { unlocked() }
+    }
+
     /// 화면 잠금이 풀렸다.
-    func unlocked() {
+    private func unlocked() {
         looking?.cancel()
         looking = Task {
             // 막 풀렸을 때는 아직 읽히지 않는다.

@@ -161,12 +161,14 @@ final class Hider {
         guard let source = Bundle.main.url(forResource: "Shelf", withExtension: nil) else { return }
         let files = FileManager.default
         let app = URL.applicationSupportDirectory.appending(path: "Bar Folder/Bar Folder에 담긴 앱.app", directoryHint: .isDirectory)
-        if !files.contentsEqual(atPath: source.path, andPath: app.path) {
+        let isNew = !files.contentsEqual(atPath: source.path, andPath: app.path)
+        if isNew {
             try? files.removeItem(at: app)
             try? files.createDirectory(at: app.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? files.copyItem(at: source, to: app)
         }
-        LSRegisterURL(app as CFURL, true)
+        // 바뀌지 않았으면 macOS가 알고 있는지만 본다. 그때도 새로 읽게 하면 켤 때마다 macOS가 단축어 색인을 다시 만드느라 몇 초씩 일한다.
+        LSRegisterURL(app as CFURL, isNew)
     }
 
     private let store: SwitchStore
