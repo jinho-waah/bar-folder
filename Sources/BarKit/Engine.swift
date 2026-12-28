@@ -19,13 +19,27 @@ public struct BarApp: Identifiable, Equatable {
         (self.id, self.pid, self.name, self.icon, self.items) = (id, pid, name, icon, items)
     }
 
-    /// 지금은 아이콘이 없는 앱. 시스템 설정에 보이는 이름과 그림으로 나타낸다. 설치되어 있지 않으면 nil.
+    /// 지금은 아이콘이 없는 앱. 켜져서 아이콘이 생겼을 때와 같은 이름과 그림으로 나타낸다. 설치되어 있지 않으면 nil.
     init?(idle id: String) {
-        guard let url = URL.app(id)?.enclosingApps.first, !url.path.hasPrefix("/System/Library/"), let bundle = Bundle(url: url) else { return nil }
-        let name = ["CFBundleDisplayName", "CFBundleName"].lazy.compactMap { bundle.object(forInfoDictionaryKey: $0) as? String }.first
+        guard let face = URL.app(id).flatMap(Self.face) else { return nil }
         self.init(
             id: id, pid: NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.processIdentifier ?? 0,
-            name: name ?? url.deletingPathExtension().lastPathComponent, icon: NSWorkspace.shared.icon(forFile: url.path), items: [])
+            name: face.name, icon: NSWorkspace.shared.icon(forFile: face.icon.path), items: [])
+    }
+
+    /// 꺼져 있는 앱을 나타낼 이름과, 그림을 가져올 앱. macOS에 딸린 앱이면 nil.
+    ///
+    /// 다른 앱 안에 든 앱도 제 이름과 제 그림으로 나타낸다. 품고 있는 앱의 것을 쓰면 둘을 함께 담았을 때 가릴 수 없다(ChatGPT와 그 안의 ChatGPT Dot).
+    /// 제 이름이나 제 그림이 없는 도우미만 품고 있는 앱의 것을 빌린다.
+    /// - Parameter app: 그 앱이 있는 곳.
+    static func face(of app: URL) -> (name: String, icon: URL)? {
+        guard let outer = app.enclosingApps.first, !outer.path.hasPrefix("/System/Library/"), Bundle(url: outer) != nil else { return nil }
+        let own = Bundle(url: app)
+        func name(_ bundle: Bundle?) -> String? {
+            ["CFBundleDisplayName", "CFBundleName"].lazy.compactMap { bundle?.object(forInfoDictionaryKey: $0) as? String }.first { !$0.isEmpty }
+        }
+        let hasIcon = ["CFBundleIconFile", "CFBundleIconName"].contains { own?.object(forInfoDictionaryKey: $0) != nil }
+        return (name(own) ?? name(Bundle(url: outer)) ?? outer.deletingPathExtension().lastPathComponent, hasIcon ? app : outer)
     }
 
     /// 찍어 둔 모습을 아이콘마다 붙인다. 적힌 글자가 그 뒤로 바뀌었으면 옛 모습이므로 붙이지 않는다.

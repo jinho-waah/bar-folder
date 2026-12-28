@@ -260,6 +260,29 @@ private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
         #expect(URL(filePath: "/usr/bin/true").enclosingApps == [])
     }
 
+    @Test func 다른_앱_안에_든_앱도_제_이름과_제_그림으로_나타낸다() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func make(_ path: String, _ info: [String: String]) throws -> URL {
+            let app = folder.appending(path: path, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: app.appending(path: "Contents"), withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: app.appending(path: "Contents/Info.plist"))
+            return app
+        }
+        let outer = try make("겉.app", ["CFBundleIdentifier": "test.outer", "CFBundleName": "겉", "CFBundleIconFile": "AppIcon"])
+        let dot = try make("겉.app/Contents/Resources/점.app", ["CFBundleIdentifier": "test.dot", "CFBundleDisplayName": "겉 점", "CFBundleName": "Dot", "CFBundleIconName": "AppIcon"])
+        let helper = try make("겉.app/Contents/Library/도우미.app", ["CFBundleIdentifier": "test.helper"])
+
+        let own = try #require(BarApp.face(of: dot))
+        #expect(own.name == "겉 점", "품고 있는 앱과 함께 담아도 이름으로 가릴 수 있다")
+        #expect(own.icon.path == dot.path)
+        let whole = try #require(BarApp.face(of: outer))
+        #expect(whole.name == "겉" && whole.icon.path == outer.path)
+        let borrowed = try #require(BarApp.face(of: helper))
+        #expect(borrowed.name == "겉" && borrowed.icon.path == outer.path, "제 이름도 제 그림도 없으면 품고 있는 앱의 것을 쓴다")
+        #expect(BarApp.face(of: URL(filePath: "/System/Library/CoreServices/Finder.app")) == nil)
+    }
+
     @Test func 스위치가_없는_앱은_생긴_뒤에_감춘다() {
         let hider = hider()
         #expect(hider.hide(["새앱"]) == [])
