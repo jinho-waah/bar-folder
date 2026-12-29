@@ -593,7 +593,7 @@ private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: root) }
         var seen: [CGSize] = []
         let live = LivePictures(root: root) { app, picture, drawn in
-            #expect(app == "a" && picture.isLight && picture.title == "" && abs(drawn.timeIntervalSinceNow) < 5)
+            #expect(app == "a" && picture.isLight && picture.title == nil && abs(drawn.timeIntervalSinceNow) < 5)
             seen.append(picture.size)
         }
         try draw(30, for: "a")
@@ -685,6 +685,8 @@ private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
         }
         #expect(app("26일").showing([old]).items[0].picture == old)
         #expect(app("27일").showing([old]).items[0].picture == nil)
+        let live = Picture(png: Data(), size: .zero, title: nil, isLight: true)
+        #expect(app("27일").showing([live]).items[0].picture == live, "앱이 스스로 남긴 그림은 글자가 달라도 지금 모습이다")
         #expect(app(nil).showing([old]).items[0].picture == old, "생략되어 글자를 알 수 없으면 마지막 모습을 쓴다")
         #expect(app(nil).showing([old]).showing([]).items[0].picture == nil, "새로 붙이면 전에 붙인 것은 남지 않는다")
     }

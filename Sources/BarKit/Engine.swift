@@ -43,11 +43,12 @@ public struct BarApp: Identifiable, Equatable {
     }
 
     /// 찍어 둔 모습을 아이콘마다 붙인다. 적힌 글자가 그 뒤로 바뀌었으면 옛 모습이므로 붙이지 않는다.
+    /// 앱이 스스로 남긴 그림은 늘 지금 모습이므로 글자를 견주지 않는다.
     func showing(_ pictures: [Picture]) -> BarApp {
         var copy = self
         for n in items.indices {
             let last = pictures.indices.contains(n) ? pictures[n] : nil
-            copy.items[n].picture = items[n].title == nil || last?.title == items[n].title ? last : nil
+            copy.items[n].picture = items[n].title == nil || last?.title == nil || last?.title == items[n].title ? last : nil
         }
         return copy
     }

@@ -7,19 +7,20 @@ public struct Picture: Codable, Equatable, Sendable {
     /// 점 단위 크기.
     public let size: CGSize
     /// 그때 적혀 있던 글자. 지금 글자와 다르면 이 그림은 옛것이다.
-    public let title: String
+    /// 앱이 스스로 남긴 그림은 글자가 바뀔 때마다 새로 오므로 견줄 글자가 없다(nil).
+    public let title: String?
     /// 어두운 배경에 맞춘 밝은 아이콘인지.
     public let isLight: Bool
 
     /// 그림에 찍힌 점은 0.5pt이다.
     static let scale: CGFloat = 2
 
-    init(png: Data, size: CGSize, title: String, isLight: Bool) {
+    init(png: Data, size: CGSize, title: String?, isLight: Bool) {
         (self.png, self.size, self.title, self.isLight) = (png, size, title, isLight)
     }
 
     /// 무언가 그려진 부분만 잘라 담는다. 비어 있으면 nil.
-    init?(_ pixels: Pixels, title: String) {
+    init?(_ pixels: Pixels, title: String?) {
         guard let ink = pixels.inkBounds, let trimmed = pixels.image?.cropping(to: ink),
               let png = NSBitmapImageRep(cgImage: trimmed).representation(using: .png, properties: [:])
         else { return nil }

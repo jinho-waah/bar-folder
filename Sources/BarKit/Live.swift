@@ -62,7 +62,7 @@ final class LivePictures {
         // 파일을 한 번 바꿔 쓰면 폴더가 바뀌었다는 신호가 두 번 온다. 같은 그림을 거듭 읽지 않는다.
         guard read[app] != drawn else { return true }
         if let data = try? Data(contentsOf: file), let pixels = NSBitmapImageRep(data: data)?.cgImage.flatMap(Pixels.init),
-           let picture = Picture(pixels, title: "") {
+           let picture = Picture(pixels, title: nil) {
             read[app] = drawn
             show(app, picture, drawn)
         }
